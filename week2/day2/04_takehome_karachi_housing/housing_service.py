@@ -1,17 +1,17 @@
-"""
-Take-Home Exercise Starter: Pure Pandas + NumPy + SQLite service
-================================================================
-Fill in each `# TODO` below using the hints, then verify with:
-  pytest -v week2/day2/04_takehome_karachi_housing/tests/test_housing.py
+"""Data layer for the Karachi Housing Finder: cleaning, SQLite queries and home matching.
+
+Nothing in this file imports Streamlit, so every function can be tested with plain pytest.
 """
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
-# Use this mapping in Task 1 to standardize messy raw neighborhood strings
+# Every known spelling of a neighborhood (trimmed and lowercased) -> its official name in areas.csv
 AREA_MAP = {
     "dha phase 6": "DHA Phase 6",
     "dha-6": "DHA Phase 6",
@@ -23,6 +23,18 @@ AREA_MAP = {
     "bahria town": "Bahria Town",
 }
 
+LISTING_COLS = [
+    "listing_id",
+    "title",
+    "area_id",
+    "area_name",
+    "bedrooms",
+    "baths",
+    "sqft",
+    "price_crore",
+    "year_built",
+]
+
 MATCH_FEATURE_COLS = ["bedrooms", "sqft", "price_crore"]
 
 
@@ -31,30 +43,59 @@ def run_housing_etl(
     raw_listings_df: pd.DataFrame,
     db_path: Path,
 ) -> tuple[pd.DataFrame, dict]:
+    """Clean the raw listings, then save them to SQLite with a quality report.
+
+    Returns (clean listings, report). The input DataFrames are never modified, and running it
+    again gives the same result because both tables are replaced rather than appended to.
     """
-    Task 1: Build a repeatable (idempotent) ETL pipeline.
-      - Input:  untouched areas_df (6 rows) and raw_listings_df (23 rows)
-      - Output: (clean_df with 20 rows, report dict) + SQLite DB + quality_report.json
-    """
-    # TODO (Task 1): Implement cleaning + SQLite load + quality_report.json
-    # Hints:
-    #   1. Copy raw_listings_df and track report = {"raw_listings": len(raw_listings_df)}
-    #   2. Remove duplicate listing_id:
-    #        clean = clean.drop_duplicates(subset=["listing_id"])
-    #        report["duplicates_removed"] = ...
-    #   3. Normalize area_raw -> area_name using AREA_MAP, then attach area_id:
-    #        clean["area_name"] = clean["area_raw"].astype(str).str.strip().str.lower().map(AREA_MAP)
-    #        area_lookup = dict(zip(areas_df["area_name"], areas_df["area_id"]))
-    #        clean["area_id"] = clean["area_name"].map(area_lookup)
-    #   4. Drop impossible negative/zero prices (price_crore <= 0) and log report["negative_prices_dropped"]
-    #   5. Compute IQR upper limit (q1 = quantile(0.25), q3 = quantile(0.75), upper = q3 + 1.5 * (q3 - q1)),
-    #      drop rows where price_crore > upper, and log report["outlier_prices_dropped"]
-    #   6. Do NOT call blind clean.dropna()! Log report["missing_year_built_kept"] and report["clean_listings"]
-    #   7. Keep columns:
-    #        ["listing_id", "title", "area_id", "area_name", "bedrooms", "baths", "sqft", "price_crore", "year_built"]
-    #   8. Save `areas` and `listings` tables to SQLite (`if_exists="replace", index=False`)
-    #      and write `quality_report.json` in `db_path.parent`.
-    raise NotImplementedError("Task 1: Implement run_housing_etl() in housing_service.py")
+    report = {"raw_listings": len(raw_listings_df)}
+
+    # 1. Remove repeated listings
+    clean = raw_listings_df.drop_duplicates(subset=["listing_id"]).copy()
+    report["duplicates_removed"] = report["raw_listings"] - len(clean)
+
+    # 2. Standardize neighborhood names, then look up their area_id
+    clean["area_name"] = clean["area_raw"].str.strip().str.lower().map(AREA_MAP)
+    area_ids = dict(zip(areas_df["area_name"], areas_df["area_id"]))
+    clean["area_id"] = clean["area_name"].map(area_ids)
+
+    # A spelling missing from AREA_MAP would get no area_id and later vanish from the INNER JOIN,
+    # so stop here and say which spelling needs adding.
+    unknown_areas = clean.loc[clean["area_id"].isna(), "area_raw"].unique().tolist()
+    if unknown_areas:
+        raise ValueError(f"Unknown neighborhood names, add them to AREA_MAP: {unknown_areas}")
+
+    # 3. Drop impossible prices first, so they cannot distort the quartiles below
+    has_valid_price = clean["price_crore"] > 0
+    report["negative_prices_dropped"] = int((~has_valid_price).sum())
+    clean = clean[has_valid_price]
+
+    # 4. Drop extreme prices above Q3 + 1.5 * IQR
+    q1 = clean["price_crore"].quantile(0.25)
+    q3 = clean["price_crore"].quantile(0.75)
+    upper_limit = q3 + 1.5 * (q3 - q1)
+    is_outlier = clean["price_crore"] > upper_limit
+    report["price_upper_limit_crore"] = round(float(upper_limit), 2)
+    report["outlier_prices_dropped"] = int(is_outlier.sum())
+    clean = clean[~is_outlier]
+
+    # 5. A blank year_built is fine (it is optional), so those rows stay in.
+    #    Int64 allows blanks and keeps years as 2021 instead of 2021.0.
+    clean["year_built"] = clean["year_built"].astype("Int64")
+    report["missing_year_built_kept"] = int(clean["year_built"].isna().sum())
+    report["clean_listings"] = len(clean)
+
+    clean = clean[LISTING_COLS].reset_index(drop=True)
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(db_path)) as conn:
+        areas_df.to_sql("areas", conn, if_exists="replace", index=False)
+        clean.to_sql("listings", conn, if_exists="replace", index=False)
+
+    report_path = db_path.parent / "quality_report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    return clean, report
 
 
 def query_all_listings(db_path: Path) -> pd.DataFrame:
