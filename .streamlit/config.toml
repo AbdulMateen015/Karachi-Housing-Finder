@@ -1,0 +1,4 @@
+# The charts are drawn on a white background, so keep the app in light mode to match
+[theme]
+base = "light"
+primaryColor = "#257de0"
