@@ -79,7 +79,6 @@ week2/day2/04_takehome_karachi_housing/
   data/raw/                         original CSV files, never modified
   data/cleaned/                     quality_report.json and the generated SQLite database
   tests/test_housing.py             pytest suite
-  README.md                         the original exercise brief
 ```
 
 ## How the matching works
